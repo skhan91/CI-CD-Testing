@@ -35,7 +35,7 @@ jobs:
           PORT: ${{ secrets.SSH_PORT }}
         run: |
           ssh -i ~/.ssh/deploy_key \
-            -p "$PORT" \
+            -p "${PORT:-22}" \
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
             -o ConnectTimeout=15 \
