@@ -30,19 +30,27 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.2'
+          tools: composer:v2
           coverage: none
 
       - name: Verify PHP Version
         run: php -v
 
+      - name: Verify Composer Version
+        run: composer --version
+
+      - name: Validate Composer Configuration
+        run: composer validate --no-check-publish
+
+      - name: Install Composer Dependencies
+        run: composer install --prefer-dist --no-interaction --no-progress
+
       - name: Check PHP Syntax
         run: |
-          echo "Starting PHP syntax validation..."
-
           find . -type f -name "*.php" \
             -not -path "./vendor/*" \
             -not -path "./.git/*" \
             -print0 | xargs -0 -r -n 1 php -l
 
       - name: Validation Completed
-        run: echo "PHP syntax validation completed successfully."
+        run: echo "PHP and Composer validation completed successfully."
