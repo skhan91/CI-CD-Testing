@@ -2,6 +2,10 @@
 name: QA Deployment
 
 on:
+  push:
+    branches:
+      - develop
+
   workflow_dispatch:
 
 permissions:
