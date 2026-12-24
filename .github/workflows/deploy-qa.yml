@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: qa-deployment
@@ -27,13 +27,12 @@ jobs:
       SSH_PORT: ${{ secrets.SSH_PORT }}
       SSH_USER: ${{ secrets.SSH_USER }}
       APP_PATH: ${{ vars.APP_PATH }}
-      RELEASE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v5
         with:
-          persist-credentials: false
+          fetch-depth: 0
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -47,6 +46,29 @@ jobs:
             -not -path "./vendor/*" \
             -not -path "./.git/*" \
             -print0 | xargs -0 -r -n 1 php -l
+
+          test -f index.php
+
+      - name: Generate Deployment Version
+        id: version
+        run: |
+          git fetch --tags
+
+          LAST_TAG=$(git tag --list 'develop/1.0.*' \
+            | grep -E '^develop/1\.0\.[0-9]+$' \
+            | sort -V | tail -n 1 || true)
+
+          if [ -z "$LAST_TAG" ]; then
+            NEW_TAG="develop/1.0.1"
+          else
+            PATCH=${LAST_TAG##*.}
+            NEW_TAG="develop/1.0.$((PATCH + 1))"
+          fi
+
+          echo "Previous version: ${LAST_TAG:-None}"
+          echo "New version: $NEW_TAG"
+
+          echo "DEPLOY_VERSION=$NEW_TAG" >> "$GITHUB_ENV"
 
       - name: Configure SSH
         env:
@@ -73,7 +95,7 @@ jobs:
             exit 1
           fi
 
-      - name: Create Release Directory
+      - name: Verify Server Directory
         run: |
           ssh -i ~/.ssh/deploy_key \
             -p "$SSH_PORT" \
@@ -81,18 +103,25 @@ jobs:
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
             "$SSH_USER@$SSH_HOST" \
-            "mkdir '$APP_PATH/releases/$RELEASE_ID'"
+            "test -d '$APP_PATH' && test -w '$APP_PATH'"
 
-      - name: Transfer Application Files
+      - name: Deploy Application Files
         run: |
           rsync -az \
+            --itemize-changes \
             --exclude='.git/' \
             --exclude='.github/' \
             --exclude='.env' \
+            --exclude='/uploads/' \
+            --exclude='/logs/' \
+            --exclude='/releases/' \
+            --exclude='/shared/' \
+            --exclude='/current' \
+            --exclude='/.deployment-version' \
             -e "ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
-            ./ "$SSH_USER@$SSH_HOST:$APP_PATH/releases/$RELEASE_ID/"
+            ./ "$SSH_USER@$SSH_HOST:$APP_PATH/"
 
-      - name: Verify Release
+      - name: Verify Deployment
         run: |
           ssh -i ~/.ssh/deploy_key \
             -p "$SSH_PORT" \
@@ -100,13 +129,37 @@ jobs:
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
             "$SSH_USER@$SSH_HOST" \
-            "cd '$APP_PATH/releases/$RELEASE_ID' && \
-            test -n \"\$(find . -type f -name '*.php' -print -quit)\" && \
-            ls -lah"
+            "cd '$APP_PATH' && test -f index.php && php -l index.php"
+
+      - name: Create Git Version Tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "$DEPLOY_VERSION" "$GITHUB_SHA" \
+            -m "QA deployment $DEPLOY_VERSION"
+
+          git push origin "refs/tags/$DEPLOY_VERSION"
+
+      - name: Save Deployment Version
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -p "$SSH_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "printf '%s\n' '$DEPLOY_VERSION' > '$APP_PATH/.deployment-version'"
 
       - name: Deployment Summary
         run: |
-          echo "QA release prepared successfully"
-          echo "Release ID: $RELEASE_ID"
-          echo "Release path: $APP_PATH/releases/$RELEASE_ID"
-          echo "Release has not been activated"
+          echo "QA deployment completed successfully"
+          echo "Version: $DEPLOY_VERSION"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Commit: $GITHUB_SHA"
+          echo "Deployment path: $APP_PATH"
+
+          echo "## QA Deployment Successful" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: $DEPLOY_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Branch: $GITHUB_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
