@@ -1,0 +1,162 @@
+
+name: QA Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to restore (e.g. develop/1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-deployment
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Rollback QA Application
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    environment: QA environment
+
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_PORT: ${{ secrets.SSH_PORT }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      APP_PATH: ${{ vars.APP_PATH }}
+      ROLLBACK_VERSION: ${{ inputs.version }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate Rollback Version
+        run: |
+          if [[ ! "$ROLLBACK_VERSION" =~ ^develop/1\.0\.[0-9]+$ ]]; then
+            echo "Invalid rollback version"
+            exit 1
+          fi
+
+          if ! git show-ref --verify --quiet "refs/tags/$ROLLBACK_VERSION"; then
+            echo "Requested version does not exist"
+            exit 1
+          fi
+
+          echo "Rollback version: $ROLLBACK_VERSION"
+
+      - name: Checkout Requested Version
+        run: |
+          git checkout --detach "refs/tags/$ROLLBACK_VERSION"
+          git log -1 --oneline
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: Validate PHP Code
+        run: |
+          find . -type f -name "*.php" \
+            -not -path "./vendor/*" \
+            -not -path "./.git/*" \
+            -print0 | xargs -0 -r -n 1 php -l
+
+          test -f index.php
+
+      - name: Configure SSH
+        env:
+          PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Validate Deployment Configuration
+        run: |
+          test -n "$SSH_HOST"
+          test -n "$SSH_PORT"
+          test -n "$SSH_USER"
+
+          if [ "$APP_PATH" != "/var/www/citygov/test-ci-cd" ]; then
+            echo "Invalid QA application path"
+            exit 1
+          fi
+
+      - name: Get Current Deployed Version
+        run: |
+          CURRENT_VERSION=$(ssh -i ~/.ssh/deploy_key \
+            -p "$SSH_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "test -d '$APP_PATH' && test -w '$APP_PATH' && \
+            (cat '$APP_PATH/.deployment-version' 2>/dev/null || echo Unknown)")
+
+          echo "Current version: $CURRENT_VERSION"
+          echo "Requested version: $ROLLBACK_VERSION"
+
+          echo "PREVIOUS_VERSION=$CURRENT_VERSION" >> "$GITHUB_ENV"
+
+      - name: Restore Application Files
+        run: |
+          rsync -az \
+            --itemize-changes \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='.env' \
+            --exclude='/uploads/' \
+            --exclude='/logs/' \
+            --exclude='/releases/' \
+            --exclude='/shared/' \
+            --exclude='/current' \
+            --exclude='/.deployment-version' \
+            -e "ssh -i $HOME/.ssh/deploy_key -p $SSH_PORT -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            ./ "$SSH_USER@$SSH_HOST:$APP_PATH/"
+
+      - name: Verify Rollback
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -p "$SSH_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "cd '$APP_PATH' && test -f index.php && php -l index.php"
+
+      - name: Update Deployment Version
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -p "$SSH_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "printf '%s\n' '$ROLLBACK_VERSION' > '$APP_PATH/.deployment-version'"
+
+      - name: Rollback Summary
+        run: |
+          echo "QA rollback completed successfully"
+          echo "Previous version: $PREVIOUS_VERSION"
+          echo "Restored version: $ROLLBACK_VERSION"
+          echo "Commit: $(git rev-parse HEAD)"
+
+          echo "## QA Rollback Completed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Previous version: $PREVIOUS_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Restored version: $ROLLBACK_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Deployment path: $APP_PATH" >> "$GITHUB_STEP_SUMMARY"
